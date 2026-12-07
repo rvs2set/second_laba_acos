@@ -24,8 +24,6 @@ def open_listen_socket(port):
         return s
     sys.exit("Ошибка: не удалось занять TCP-порт (все заняты?)")
 def ask_continue(listen, udp, sid, port):
-    """Спросить 'работаем или заканчиваем', но не зависать: отвечаем на поиск
-    серверов, а если пришёл клиент - вопрос снимается."""
     print(f"[сервер] Клиентов нет уже {c.TIMEOUT:g} сек. "
           "Работаем дальше или заканчиваем? [w=работаем / q=закончить]: ",
           end="", flush=True)
@@ -38,7 +36,7 @@ def ask_continue(listen, udp, sid, port):
             return True
         if sys.stdin in ready:
             line = sys.stdin.readline()
-            if line == "":               # ввод закрыт (Ctrl+D)
+            if line == "":               
                 return False
             ans = line.strip().lower()
             if ans in ("q", "quit", "exit", "з", "закончить"):
@@ -108,7 +106,7 @@ def main():
                     conns[cn.fd] = cn
                     last_activity = time.monotonic()
                 elif s is udp:
-                    c.answer_discovery(udp, sid, port)   # просто "я здесь"
+                    c.answer_discovery(udp, sid, port)   
                 else:
                     cn = conns.get(s.fileno())
                     if cn is None:
@@ -122,7 +120,6 @@ def main():
                         print(f"[сервер {sid}] клиент '{cn.client_id}' отключился")
                     cn.close()
                     del conns[fd]
-
             if not registered() and time.monotonic() - last_activity >= c.TIMEOUT:
                 if not ask_continue(listen, udp, sid, port):
                     break
