@@ -1,136 +1,76 @@
-#!/usr/bin/env python3
 import argparse
-import os
-import select
-import signal
+import logging
 import socket
-import sys
-import time
-import common as c
-def is_ping(text):
-    return text.lower() == "ping"
-def open_listen_socket(port):
-    ports = [port] if port else range(c.BASE_PORT, c.BASE_PORT + c.PORT_TRIES)
-    for p in ports:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("", p))          
-        except OSError:
-            s.close()
-            continue
-        s.listen(5)
-        s.setblocking(False)
-        return s
-    sys.exit("Ошибка: не удалось занять TCP-порт (все заняты?)")
-def ask_continue(listen, udp, sid, port):
-    print(f"[сервер] Клиентов нет уже {c.TIMEOUT:g} сек. "
-          "Работаем дальше или заканчиваем? [w=работаем / q=закончить]: ",
-          end="", flush=True)
-    while True:
-        ready, _, _ = select.select([sys.stdin, listen, udp], [], [])
-        if udp in ready:
-            c.answer_discovery(udp, sid, port)
-        if listen in ready:
-            print("\n[сервер] пришёл клиент, продолжаю работу")
-            return True
-        if sys.stdin in ready:
-            line = sys.stdin.readline()
-            if line == "":               
-                return False
-            ans = line.strip().lower()
-            if ans in ("q", "quit", "exit", "з", "закончить"):
-                return False
-            if ans in ("w", "", "work", "ц", "работаем"):
-                return True
-            print("Введите w (работаем) или q (закончить): ", end="", flush=True)
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--id", default=f"srv{os.getpid()}", help="id сервера")
-    parser.add_argument("--port", type=int, default=0,
-                        help=f"TCP-порт (по умолчанию {c.BASE_PORT}, если занят - следующий)")
-    args = parser.parse_args()
-    sid = args.id
-    if not c.valid_id(sid):
-        sys.exit("Ошибка: id - латинские буквы, цифры, _ и -, до 32 символов")
-    listen = open_listen_socket(args.port)
-    port = listen.getsockname()[1]
+import string
+import threading
+
+from protocol import PacketFormatError, pack_text, unpack_text
+log = logging.getLogger(__name__)
+def process_client(client_sock: socket.socket, client_addr: tuple) -> None:
+    log.info("Подключение от %s", client_addr)
     try:
-        udp = c.discovery_server_socket()
-    except OSError as e:
-        listen.close()
-        sys.exit(f"Ошибка: не удалось открыть UDP-порт {c.DISCOVERY_PORT}: {e}")
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    conns = {}                       
-    last_activity = time.monotonic()
-    print(f"[сервер {sid}] запущен: TCP-порт {port}, поиск по UDP-порту {c.DISCOVERY_PORT}")
-    def registered():
-        return {cn.client_id: cn for cn in conns.values() if cn.client_id}
-    def handle(conn, sender, cmd, text):
-        who = conn.addr[0] if conn.addr else "?"
-        if not c.valid_id(sender):
-            return
-        if cmd == c.HELLO:
-            if sender in registered() and registered()[sender] is not conn:
-                print(f"[сервер {sid}] id '{sender}' уже занят, отказ ({who})")
-                conn.send(sid, c.ERROR, f"id '{sender}' уже занят")
-                conn.close()
-                return
-            conn.client_id = sender
-            print(f"[сервер {sid}] клиент '{sender}' ({who}) подключился")
-            conn.send(sid, c.ACK, "connected")
-        elif cmd == c.BYE:
-            conn.close()
-        elif cmd == c.MSG:
-            if conn.client_id is None:
-                conn.send(sid, c.ERROR, "сначала подключитесь")
-            elif sender != conn.client_id:
-                conn.send(sid, c.ERROR, "чужой id")
-            elif is_ping(text):
-                print(f"[сервер {sid}] от '{sender}': {text!r} -> pong")
-                conn.send(sid, c.PONG, "pong")
-            else:
-                print(f"[сервер {sid}] от '{sender}': {text!r} -> ошибка")
-                conn.send(sid, c.ERROR, "нет, неправильно")
-    try:
-        while True:
-            watch = [listen, udp] + [cn.sock for cn in conns.values()]
-            ready, _, _ = select.select(watch, [], [], 1.0)
-            for s in ready:
-                if s is listen:
-                    try:
-                        sock, addr = listen.accept()
-                    except OSError:
-                        continue
-                    cn = c.Conn(sock, addr)
-                    conns[cn.fd] = cn
-                    last_activity = time.monotonic()
-                elif s is udp:
-                    c.answer_discovery(udp, sid, port)   
-                else:
-                    cn = conns.get(s.fileno())
-                    if cn is None:
-                        continue
-                    for sender, cmd, text in cn.recv():
-                        last_activity = time.monotonic()
-                        handle(cn, sender, cmd, text)
-            for fd, cn in list(conns.items()):
-                if cn.closed:
-                    if cn.client_id:
-                        print(f"[сервер {sid}] клиент '{cn.client_id}' отключился")
-                    cn.close()
-                    del conns[fd]
-            if not registered() and time.monotonic() - last_activity >= c.TIMEOUT:
-                if not ask_continue(listen, udp, sid, port):
+        with client_sock, client_sock.makefile("rb") as stream:
+            client_sock.settimeout(60.0)
+            while True:
+                try:
+                    incoming = unpack_text(stream)
+                except PacketFormatError as err:
+                    client_sock.sendall(pack_text(f"error: {err}"))
                     break
-                last_activity = time.monotonic()
-    except KeyboardInterrupt:
-        print()
+                except UnicodeDecodeError:
+                    client_sock.sendall(pack_text("error: invalid UTF-8"))
+                    continue
+
+                if incoming is None:
+                    break
+
+                reply = "pong" if check_ping_command(incoming) else "error: expected ping"
+                client_sock.sendall(pack_text(reply))
+                log.info("%s | запрос: %r -> ответ: %s", client_addr, incoming, reply)
+    except OSError as err:
+        log.info("Сбой соединения с %s: %s", client_addr, err)
     finally:
-        for cn in conns.values():
-            cn.close()
-        listen.close()
-        udp.close()
-        print(f"[сервер {sid}] остановлен")
+        log.info("Клиент %s отключён", client_addr)
+
+
+def check_ping_command(raw_text: str) -> bool:
+    trim_chars = string.whitespace + string.punctuation + "…—–«»"
+    normalized = raw_text.lower().strip(trim_chars)
+    return normalized in {"ping", "пинг"}
+
+
+def start_server() -> None:
+    cli = argparse.ArgumentParser(description="TCP-сервер обмена сообщениями ping/pong")
+    cli.add_argument("--host", default="0.0.0.0", help="IP-адрес для прослушивания")
+    cli.add_argument("--port", type=int, default=5000, help="TCP-порт сервера")
+    opts = cli.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="[%(threadName)s] %(message)s")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv_sock:
+        srv_sock.bind((opts.host, opts.port))
+        srv_sock.listen()
+        bind_host, bind_port = srv_sock.getsockname()
+        print(
+            f"Сервер запущен на {bind_host}:{bind_port} (для выхода нажмите Ctrl+C)",
+            flush=True,
+        )
+
+        while True:
+            conn, addr = srv_sock.accept()
+            client_thread = threading.Thread(
+                target=process_client,
+                args=(conn, addr),
+                name=f"session-{addr[0]}:{addr[1]}",
+                daemon=True,
+            )
+            client_thread.start()
+
 if __name__ == "__main__":
-    main()
+    try:
+        start_server()
+    except KeyboardInterrupt:
+        print("\nРабота сервера завершена.")
+    except OSError as err:
+        print(f"Критическая ошибка сервера: {err}")
+        raise SystemExit(1)
